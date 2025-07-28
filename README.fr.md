@@ -6,6 +6,9 @@ Un serveur MCP pour vous aider à faire vos achats en ligne en laissant à votre
 
 Ce projet utilise [Playwright](https://playwright.dev/) pour naviguer sur les sites WEBs compatibles.
 
+<img width="1390" height="969" alt="image" src="https://github.com/user-attachments/assets/46d5ae39-6a44-48a2-bdfb-d75851af1600" />
+
+
 ## Sites compatibles
 
 - [Amazon.com](https://www.amazon.com/), [Amazon.fr](https://www.amazon.fr/), [Amazon.de](https://www.amazon.de/), [Amazon.co.uk](https://www.amazon.co.uk/), [Amazon.it](https://www.amazon.it/), [Amazon.es](https://www.amazon.es/), [Amazon.com.be](https://www.amazon.com.be/)
