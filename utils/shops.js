@@ -1,4 +1,7 @@
 const { createPage } = require("./browser.js")
+const { execFile } = require("child_process")
+
+const pepperUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 
 const validShops = [
 	{
@@ -268,35 +271,137 @@ async function searchEbay(query, baseUrl){
 	await page.close()
 	return products
 }
-async function searchPepper(query, baseUrl){
-	var page = await createPage({ isMobile: false })
+function decodeHtmlEntities(value){
+	return value.replace(/&quot;/g, "\"").replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+}
+
+function parsePepperVue3(payloads){
+	var threads = []
+
+	for (var payload of payloads){
+		try {
+			var data = JSON.parse(decodeHtmlEntities(payload))
+			if(data?.name == "ThreadMainListItemNormalizer" && data?.props?.thread) threads.push(data.props.thread)
+		} catch (e){}
+	}
+
+	return threads
+}
+
+function extractPepperVue3(html){
+	var payloads = []
+
+	for (var match of html.matchAll(/data-vue3=(?:'([^']*)'|"([^"]*)")/g)) payloads.push(match[1] ?? match[2])
+
+	return parsePepperVue3(payloads)
+}
+
+function formatPepperPrice(price, baseUrl){
+	if(price === 0) return "Free"
+	if(typeof price != "number" || !Number.isFinite(price)) return "Could not find price, this product may be out of stock or expired"
+
+	var host = new URL(baseUrl).hostname
+	var currency = "€"
+	if(host.includes("hotukdeals")) currency = "£"
+	else if(host.includes("pepperdeals")) currency = "$"
+	else if(host.includes("pepper.pl")) currency = "zł"
+
+	return `${price} ${currency}`
+}
+
+function getPepperDealUrl(thread, baseUrl){
+	var origin = new URL(baseUrl).origin
+	var host = new URL(baseUrl).hostname
+	var path = "deals"
+
+	if(host.includes("dealabs")) path = "bons-plans"
+	else if(host.includes("pepper.pl")) path = "promocje"
+	else if(host.includes("chollometro")) path = "ofertas"
+
+	if(thread?.threadId && thread?.titleSlug) return `${origin}/${path}/${thread.titleSlug}-${thread.threadId}`
+	return thread?.shareableLink || ""
+}
+
+function mapPepperThread(thread, baseUrl){
+	return {
+		name: thread?.title || "No name",
+		price: formatPepperPrice(thread?.price, baseUrl),
+		url: getPepperDealUrl(thread, baseUrl),
+		votesCount: typeof thread?.temperature == "number" ? `${Math.round(thread.temperature)}°` : "Unknown",
+		seller: thread?.merchant?.merchantName || "Unknown",
+		description: thread?.listCardDescription || "",
+		expiredStatus: thread?.isExpired || thread?.isGone || thread?.deletedAt ? "Expired" : "N/A"
+	}
+}
+
+async function fetchPepperThreads(query, baseUrl){
 	try {
-		await page.goto(`${baseUrl}/search?q=${encodeURIComponent(query)}`)
-		await page.waitForSelector("div.js-threadList > article.thread", { timeout: 10000 })
-	} catch (e){}
-	process.stderr.write("\n\nPage loaded, now searching for products...\n")
-
-	var products = await page.$$eval("div.js-threadList > article.thread", items => {
-		return items.map(item => {
-			var name = item?.querySelector(".threadListCard-body > .thread-title > a")?.innerText || item?.querySelector(".threadListCard-body > .thread-title > a")?.getAttribute("title") || "No name"
-			var price = item?.querySelector(".text--b.size--all-xl.size--fromW3-xxl.thread-price")?.innerText || item?.querySelector(".thread-price")?.innerText || item?.querySelector("div.threadListCard-body > div.box--contents > div > div > span > span > span.color--text-NeutralSecondary")?.innerText || "Could not find price, this product may be out of stock or expired"
-			var url = item?.querySelector(".threadListCard-body > .thread-title > a")?.href || item?.querySelector("a")?.href || ""
-			var votesCount = item?.querySelector("button.cept-vote-temp.vote-temp")?.innerText || item?.querySelector(".threadListCard-header")?.innerText || "Unknown"
-			var seller = item?.querySelector("[data-t=\"merchantLink\"]")?.innerText || "Unknown"
-			var description = item?.querySelector("div.userHtml.userHtml-content")?.innerText || ""
-			var expiredStatus = item?.querySelector(".chip.chip--type-expired")?.innerText || "N/A"
-
-			return {
-				name,
-				price,
-				url,
-				votesCount,
-				seller,
-				description,
-				expiredStatus
-			}
+		var response = await fetch(`${baseUrl}/search?q=${encodeURIComponent(query)}`, {
+			headers: {
+				"User-Agent": pepperUserAgent,
+				"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+				"Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"
+			},
+			signal: AbortSignal.timeout(15000)
 		})
+		if(!response.ok) return []
+
+		return extractPepperVue3(await response.text())
+	} catch (e){
+		return []
+	}
+}
+
+function fetchPepperHtmlWithCurl(url){
+	// Some Pepper sites (pepper.pl) reject Node's fetch with a Cloudflare 403 but answer curl, which avoids launching Chromium
+	return new Promise(resolve => {
+		execFile("curl", ["-s", "-L", "--compressed", "--max-time", "15", "-A", pepperUserAgent, "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "-H", "Accept-Language: fr-FR,fr;q=0.9,en;q=0.8", url], { maxBuffer: 20 * 1024 * 1024 }, (error, stdout) => resolve(error ? "" : stdout))
 	})
+}
+
+async function searchPepper(query, baseUrl){
+	// Pepper sites (Dealabs, hotukdeals, mydealz...) now render thread cards with Vue 3: the deal data is embedded as JSON in the data-vue3 attribute of each card
+	var threads = await fetchPepperThreads(query, baseUrl)
+	if(threads.length == 0) threads = extractPepperVue3(await fetchPepperHtmlWithCurl(`${baseUrl}/search?q=${encodeURIComponent(query)}`))
+	var products = threads.map(thread => mapPepperThread(thread, baseUrl))
+
+	if(products.length == 0){
+		var page = await createPage({ isMobile: false })
+		try {
+			await page.goto(`${baseUrl}/search?q=${encodeURIComponent(query)}`)
+			await page.waitForSelector("div.js-threadList [data-vue3], div.js-threadList > article.thread", { timeout: 10000 })
+		} catch (e){}
+		process.stderr.write("\n\nPage loaded, now searching for products...\n")
+
+		var payloads = await page.$$eval("[data-vue3]", elements => elements.map(element => element.getAttribute("data-vue3"))).catch(() => [])
+		products = parsePepperVue3(payloads).map(thread => mapPepperThread(thread, baseUrl))
+
+		// Fallback for Pepper sites still using the old server-rendered thread cards
+		if(products.length == 0) products = await page.$$eval("div.js-threadList > article.thread", items => {
+			return items.map(item => {
+				var name = item?.querySelector(".threadListCard-body > .thread-title > a")?.innerText || item?.querySelector(".threadListCard-body > .thread-title > a")?.getAttribute("title") || "No name"
+				var price = item?.querySelector(".text--b.size--all-xl.size--fromW3-xxl.thread-price")?.innerText || item?.querySelector(".thread-price")?.innerText || item?.querySelector("div.threadListCard-body > div.box--contents > div > div > span > span > span.color--text-NeutralSecondary")?.innerText || "Could not find price, this product may be out of stock or expired"
+				var url = item?.querySelector(".threadListCard-body > .thread-title > a")?.href || item?.querySelector("a")?.href || ""
+				var votesCount = item?.querySelector("button.cept-vote-temp.vote-temp")?.innerText || item?.querySelector(".threadListCard-header")?.innerText || "Unknown"
+				var seller = item?.querySelector("[data-t=\"merchantLink\"]")?.innerText || "Unknown"
+				var description = item?.querySelector("div.userHtml.userHtml-content")?.innerText || ""
+				var expiredStatus = item?.querySelector(".chip.chip--type-expired")?.innerText || "N/A"
+
+				return {
+					name,
+					price,
+					url,
+					votesCount,
+					seller,
+					description,
+					expiredStatus
+				}
+			})
+		}).catch(() => [])
+
+		await page.close()
+	} else process.stderr.write("\n\nPage loaded, now searching for products...\n")
+
 	products = products.filter(product => product.name && product.price && product.url && !product.name.startsWith("No name") && product.url != "")
 	products = products.filter(product => product.expiredStatus == "N/A")
 
@@ -311,7 +416,6 @@ async function searchPepper(query, baseUrl){
 
 	process.stderr.write(`\n\nFound ${products.length} products on Pepper.\n`)
 
-	await page.close()
 	return products
 }
 
